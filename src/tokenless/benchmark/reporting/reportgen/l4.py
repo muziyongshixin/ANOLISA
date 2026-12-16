@@ -10,6 +10,32 @@ from pathlib import Path
 
 from .model import ReportError, Row, count, digest, number, read_json
 
+_VALID_UTC_OFFSET = re.compile(
+    r"(?:[01][0-9]|2[0-3])"
+    r"(?::[0-5][0-9](?::[0-5][0-9](?:[.,][0-9]+)?)?"
+    r"|[0-5][0-9](?:[0-5][0-9](?:[.,][0-9]+)?)?)?"
+)
+
+
+def parse_timestamp(value: object) -> datetime:
+    """Parse an ISO-8601 timestamp and reject out-of-range UTC offsets.
+
+    Python 3.12's ``datetime.fromisoformat`` silently carries offset minutes
+    or seconds >= 60 into the next unit (for example ``+00:60`` becomes
+    ``+01:00``) instead of raising ``ValueError``.
+    """
+    if not isinstance(value, str):
+        raise ReportError("L4 时间记录不可解析")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ReportError("L4 时间记录不可解析") from error
+    if parsed.tzinfo is not None and not value.endswith(("Z", "z")):
+        sign = max(value.rfind("+"), value.rfind("-"))
+        if sign < 0 or _VALID_UTC_OFFSET.fullmatch(value[sign + 1 :]) is None:
+            raise ReportError("L4 时间记录不可解析")
+    return parsed
+
 
 def selected_ids(arm):
     for path in (arm / "selection.json", arm / "run" / "run_metadata.json"):
@@ -174,10 +200,9 @@ def load(path, input_index=1):
                 if meta.get("started_at") and meta.get("ended_at"):
                     try:
                         duration = (
-                            datetime.fromisoformat(meta["ended_at"])
-                            - datetime.fromisoformat(meta["started_at"])
+                            parse_timestamp(meta["ended_at"]) - parse_timestamp(meta["started_at"])
                         ).total_seconds()
-                    except (ValueError, TypeError) as error:
+                    except TypeError as error:
                         raise ReportError("L4 时间记录不可解析") from error
                 capture_path = arm / "tool-results.json"
                 capture = read_json(capture_path) if capture_path.is_file() else {}

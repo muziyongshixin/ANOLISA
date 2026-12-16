@@ -1363,3 +1363,135 @@ def test_repeated_evaluation_compares_task_verdicts(tmp_path, conflict, unscored
             documents = generate(options)
             assert "66.7%" in documents["tokenless-report_zh.md"]
             assert all("task-two" not in text for text in documents.values())
+
+
+@pytest.mark.parametrize("field", ["started_at", "ended_at"])
+@pytest.mark.parametrize(
+    "bad_timestamp",
+    [
+        "2026-12-01T01:45:00+00:60",
+        "2026-12-01T01:45:00-00:60",
+        "2026-12-01T01:45:00+24:00",
+        "2026-12-01T01:45:00-24:00",
+        "2026-12-01T01:45:00+01:99",
+        "2026-12-01T01:45:00+23:60",
+        "2026-12-01T01:45:00+0060",
+        "2026-12-01T01:45:00-0060",
+        "2026-12-01T01:45:00+00:00:60",
+        "2026-12-01T01:45:00-00:00:60",
+        "2026-12-01T01:45:00+00:60:00",
+        "2026-12-01T01:45:00+00:00:60.5",
+        "2026-12-01T01:45:00+000060",
+        "2026-12-01T01:45:00+01.5",
+        "2026-12-01T01:45:00+01:30.5",
+        True,
+    ],
+)
+def test_l4_rejects_invalid_utc_offset_timestamps(tmp_path, field, bad_timestamp):
+    from reportgen.l4 import load
+
+    metadata = {
+        "instance_ids": ["case-one"],
+        "started_at": "2026-12-01T01:45:00Z",
+        "ended_at": "2026-12-01T02:00:00Z",
+    }
+    metadata[field] = bad_timestamp
+    save(tmp_path / "out/repeat-1/arm-a/run/run_metadata.json", metadata)
+    with pytest.raises(ReportError, match="L4 时间记录不可解析"):
+        load(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "started_at, ended_at, expected_s",
+    [
+        ("2026-12-01T01:45:00Z", "2026-12-01T02:00:00Z", 900.0),
+        ("2026-12-01T01:45:00+00:00", "2026-12-01T02:00:00Z", 900.0),
+        ("2026-12-01T01:45:00-00:00", "2026-12-01T02:00:00Z", 900.0),
+        ("2026-12-01T09:45:00+08:00", "2026-12-01T02:00:00Z", 900.0),
+        ("2026-12-01T01:45:00-05:30", "2026-12-01T07:30:00Z", 900.0),
+        ("2026-12-01T01:45:00+23:59", "2026-11-30T02:01:00Z", 900.0),
+        ("2026-12-01T01:45:00-23:59", "2026-12-02T01:59:00Z", 900.0),
+        ("2026-12-01T09:45:00+0800", "2026-12-01T02:00:00Z", 900.0),
+        ("2026-12-01T09:45:00+08", "2026-12-01T02:00:00Z", 900.0),
+        ("2026-12-01T03:15:45+01:30:45", "2026-12-01T02:00:00Z", 900.0),
+        ("2026-12-01T01:45:00", "2026-12-01T02:00:00", 900.0),
+    ],
+)
+def test_l4_valid_utc_offsets_compute_exact_duration(tmp_path, started_at, ended_at, expected_s):
+    from reportgen.l4 import load
+
+    save(
+        tmp_path / "out/repeat-1/arm-a/run/run_metadata.json",
+        {"instance_ids": ["case-one"], "started_at": started_at, "ended_at": ended_at},
+    )
+    row = load(tmp_path)[0]
+    assert row.task["duration_s"] == expected_s
+
+
+def test_l4_rejects_mixed_naive_and_aware_timestamps(tmp_path):
+    from reportgen.l4 import load
+
+    save(
+        tmp_path / "out/repeat-1/arm-a/run/run_metadata.json",
+        {
+            "instance_ids": ["case-one"],
+            "started_at": "2026-12-01T01:45:00",
+            "ended_at": "2026-12-01T02:00:00Z",
+        },
+    )
+    with pytest.raises(ReportError, match="L4 时间记录不可解析"):
+        load(tmp_path)
+
+
+def test_l4_cli_rejects_invalid_utc_offset_and_accepts_valid_control(tmp_path):
+    reporting_dir = Path(__file__).resolve().parents[1]
+
+    def run_cli(case_name, metadata):
+        root = tmp_path / case_name
+        (root / "eval").mkdir(parents=True)
+        save(root / "out/repeat-1/arm-a/run/run_metadata.json", metadata)
+        out_dir = tmp_path / f"{case_name}-out"
+        result = subprocess.run(
+            [sys.executable, "-m", "reportgen", "--l4", str(root), "--out", str(out_dir)],
+            cwd=reporting_dir,
+            capture_output=True,
+            text=True,
+        )
+        return result, out_dir
+
+    bad_start, bad_start_out = run_cli(
+        "bad-start",
+        {
+            "instance_ids": ["case-one"],
+            "started_at": "2026-12-01T01:45:00+00:60",
+            "ended_at": "2026-12-01T02:00:00Z",
+        },
+    )
+    assert bad_start.returncode == 2
+    assert "L4 时间记录不可解析" in bad_start.stderr
+    assert not (bad_start_out / "tokenless-report_zh.md").exists()
+
+    bad_end, bad_end_out = run_cli(
+        "bad-end",
+        {
+            "instance_ids": ["case-one"],
+            "started_at": "2026-12-01T01:45:00Z",
+            "ended_at": "2026-12-01T02:00:00+00:60",
+        },
+    )
+    assert bad_end.returncode == 2
+    assert "L4 时间记录不可解析" in bad_end.stderr
+    assert not (bad_end_out / "tokenless-report_zh.md").exists()
+
+    valid, valid_out = run_cli(
+        "valid-control",
+        {
+            "instance_ids": ["case-one"],
+            "started_at": "2026-12-01T01:45:00+00:00",
+            "ended_at": "2026-12-01T02:00:00Z",
+        },
+    )
+    assert valid.returncode == 0, valid.stderr
+    report_text = (valid_out / "tokenless-report_zh.md").read_text(encoding="utf-8")
+    assert "900.000 s" in report_text
+    assert "4500.000 s" not in report_text
